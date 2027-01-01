@@ -478,7 +478,7 @@ export function GalleryView({
           ) : (
             <>
               <div className="flex items-baseline gap-2.5">
-                <h1 className="font-serif text-2xl tracking-tight text-ink sm:text-[26px]">
+                <h1 className="font-sans font-semibold text-2xl tracking-tight text-ink sm:text-[26px]">
                   Kid Art Archive
                 </h1>
                 {items.length > 0 && (
@@ -581,7 +581,7 @@ export function GalleryView({
                       <Sparkles className="h-3.5 w-3.5 text-accent" />
                       <span>Picture of the Day</span>
                     </div>
-                    <h2 className="mt-2 font-serif text-2xl text-ink sm:text-3xl">
+                    <h2 className="mt-2 font-sans font-semibold text-2xl text-ink sm:text-3xl">
                       {pictureOfTheDay.title || `Untitled by ${pictureOfTheDay.kid}`}
                     </h2>
                     <p className="mt-1.5 text-sm tabular-nums text-muted">
@@ -722,7 +722,7 @@ export function GalleryView({
             <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-hairline bg-paper text-muted shadow-frame">
               <Camera className="h-6 w-6" />
             </div>
-            <h2 className="font-serif text-2xl text-ink">Your gallery wall is empty</h2>
+            <h2 className="font-sans font-semibold text-2xl text-ink">Your gallery wall is empty</h2>
             <p className="mt-2 text-sm leading-relaxed text-muted">
               Tap the camera button to photograph a piece, auto-crop its perspective, and
               archive it directly to your Google Drive.
