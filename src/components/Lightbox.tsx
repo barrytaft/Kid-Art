@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Archive,
   Check,
@@ -8,17 +8,35 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Loader2,
+  PackageOpen,
   Pencil,
+  Recycle,
+  RotateCw,
   Trash2,
   X,
 } from 'lucide-react';
-import { apiDelete, apiGetFull, apiUpdateMeta, getDriveViewUrl } from '../lib/api';
+import {
+  apiDelete,
+  apiGetFull,
+  apiReplaceImage,
+  apiUpdateMeta,
+  getDriveViewUrl,
+} from '../lib/api';
+import {
+  getBoxState,
+  normalizeBoxValue,
+  RECYCLED_BOX,
+} from '../lib/boxes';
 import {
   deleteCachedItem,
   getQueuedUpload,
   putCachedItem,
+  putCachedThumb,
+  updatePendingUploadImages,
   updatePendingUploadMeta,
+  updateSyncedItemImageIds,
 } from '../lib/db';
+import { rotateImageToJpegs } from '../lib/imagePipeline';
 import type { AppConfig, ArtItem } from '../types';
 
 interface LightboxProps {
@@ -30,8 +48,13 @@ interface LightboxProps {
   onClose: () => void;
   onSelect: (item: ArtItem) => void;
   onUpdated: (item: ArtItem) => void;
+  onThumbUpdated: (id: string, thumbDataUrl: string) => void;
   onDeleted: (id: string) => void;
 }
+
+type RotationDeg = 0 | 90 | 180 | 270;
+
+const ROTATION_DEBOUNCE_MS = 1200;
 
 // Keep loaded full-res data URLs cached in memory for the current session
 const fullResSessionCache = new Map<string, string>();
@@ -45,6 +68,7 @@ export function Lightbox({
   onClose,
   onSelect,
   onUpdated,
+  onThumbUpdated,
   onDeleted,
 }: LightboxProps) {
   const [fullUrl, setFullUrl] = useState<string | null>(() =>
@@ -65,16 +89,168 @@ export function Lightbox({
   const [deleting, setDeleting] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
+  // Rotation state (supports rapid multi-taps with 1.2s auto-commit debounce or manual Save Rotation)
+  const [pendingRotationDeg, setPendingRotationDeg] = useState<RotationDeg>(0);
+  const [savingRotation, setSavingRotation] = useState(false);
+  const [rotationError, setRotationError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const currentItemRef = useRef(item);
+  const pendingRotationRef = useRef<RotationDeg>(0);
+  const rotationTimerRef = useRef<number | null>(null);
+  const committingIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    currentItemRef.current = item;
+  }, [item]);
+
   const currentIdx = items.findIndex((i) => i.id === item.id);
   const prevItem = currentIdx > 0 ? items[currentIdx - 1] : null;
   const nextItem =
     currentIdx >= 0 && currentIdx < items.length - 1 ? items[currentIdx + 1] : null;
 
-  // Reset inline editor state only when switching to a different artwork
+  const commitRotation = useCallback(
+    async (targetItem: ArtItem, netDeg: 90 | 180 | 270) => {
+      if (committingIdsRef.current.has(targetItem.id)) return;
+      committingIdsRef.current.add(targetItem.id);
+
+      const isStillViewing = () =>
+        mountedRef.current && currentItemRef.current.id === targetItem.id;
+
+      if (isStillViewing()) {
+        setSavingRotation(true);
+        setRotationError(null);
+      }
+
+      try {
+        // Case A: Still waiting in local pending upload queue (not yet on Drive)
+        const queued =
+          targetItem.pending || !targetItem.fileId
+            ? await getQueuedUpload(targetItem.id)
+            : undefined;
+
+        if (queued?.fullBlob) {
+          const rotated = await rotateImageToJpegs(queued.fullBlob, netDeg);
+          await updatePendingUploadImages(
+            targetItem.id,
+            rotated.fullBlob,
+            rotated.thumbDataUrl
+          );
+          onThumbUpdated(targetItem.id, rotated.thumbDataUrl);
+          if (isStillViewing()) {
+            setFullUrl(rotated.fullDataUrl);
+            setPendingRotationDeg(0);
+            pendingRotationRef.current = 0;
+          }
+          return;
+        }
+
+        // Case B: Synced on Google Drive — ensure full-res is loaded, rotate, cache thumb immediately, replace on Drive
+        if (!targetItem.fileId) {
+          throw new Error('Original image is not available to rotate.');
+        }
+
+        let sourceFull = fullResSessionCache.get(targetItem.fileId);
+        if (!sourceFull) {
+          const fetched = await apiGetFull(config, targetItem.fileId);
+          sourceFull = fetched.dataUrl;
+          fullResSessionCache.set(targetItem.fileId, sourceFull);
+        }
+
+        const rotated = await rotateImageToJpegs(sourceFull, netDeg);
+
+        // Update local IndexedDB thumbnail & gallery state immediately
+        await putCachedThumb(targetItem.id, rotated.thumbDataUrl);
+        onThumbUpdated(targetItem.id, rotated.thumbDataUrl);
+        if (isStillViewing()) {
+          setFullUrl(rotated.fullDataUrl);
+          setPendingRotationDeg(0);
+          pendingRotationRef.current = 0;
+        }
+
+        const res = await apiReplaceImage(config, {
+          id: targetItem.id,
+          fullBase64: rotated.fullDataUrl,
+          thumbBase64: rotated.thumbDataUrl,
+        });
+
+        fullResSessionCache.delete(targetItem.fileId);
+        fullResSessionCache.set(res.fileId, rotated.fullDataUrl);
+
+        const updated = await updateSyncedItemImageIds(
+          targetItem.id,
+          res.fileId,
+          res.thumbId,
+          rotated.thumbDataUrl
+        );
+        onUpdated(
+          updated ?? {
+            ...targetItem,
+            fileId: res.fileId,
+            thumbId: res.thumbId,
+          }
+        );
+      } catch (err) {
+        if (isStillViewing()) {
+          setRotationError(
+            err instanceof Error ? err.message : 'Could not save rotated image.'
+          );
+        }
+      } finally {
+        committingIdsRef.current.delete(targetItem.id);
+        if (isStillViewing()) {
+          setSavingRotation(false);
+        }
+      }
+    },
+    [config, onThumbUpdated, onUpdated]
+  );
+
+  const flushPendingRotation = useCallback(() => {
+    if (rotationTimerRef.current !== null) {
+      window.clearTimeout(rotationTimerRef.current);
+      rotationTimerRef.current = null;
+    }
+    const deg = pendingRotationRef.current;
+    if (deg !== 0) {
+      const target = currentItemRef.current;
+      pendingRotationRef.current = 0;
+      setPendingRotationDeg(0);
+      void commitRotation(target, deg);
+    }
+  }, [commitRotation]);
+
+  // Flush any pending rotation if Lightbox unmounts
+  useEffect(() => {
+    return () => {
+      if (rotationTimerRef.current !== null) {
+        window.clearTimeout(rotationTimerRef.current);
+        rotationTimerRef.current = null;
+      }
+      const deg = pendingRotationRef.current;
+      if (deg !== 0) {
+        pendingRotationRef.current = 0;
+        void commitRotation(currentItemRef.current, deg);
+      }
+    };
+  }, [commitRotation]);
+
+  // Reset inline editor & rotation UI state only when switching to a different artwork
   useEffect(() => {
     setEditing(false);
     setConfirmDelete(false);
     setMetaError(null);
+    setRotationError(null);
+    setPendingRotationDeg(0);
+    pendingRotationRef.current = 0;
+    setSavingRotation(committingIdsRef.current.has(item.id));
     setEditKid(item.kid);
     setEditBox(item.box);
     setEditDate(item.date);
@@ -138,16 +314,55 @@ export function Lightbox({
     };
   }, [item.id, item.fileId, item.pending, config]);
 
+  const handleClose = useCallback(() => {
+    flushPendingRotation();
+    onClose();
+  }, [flushPendingRotation, onClose]);
+
+  const handleNavigate = useCallback(
+    (target: ArtItem) => {
+      flushPendingRotation();
+      onSelect(target);
+    },
+    [flushPendingRotation, onSelect]
+  );
+
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (editing) return;
-      if (e.key === 'Escape') onClose();
-      if (e.key === 'ArrowLeft' && prevItem) onSelect(prevItem);
-      if (e.key === 'ArrowRight' && nextItem) onSelect(nextItem);
+      if (e.key === 'Escape') handleClose();
+      if (e.key === 'ArrowLeft' && prevItem) handleNavigate(prevItem);
+      if (e.key === 'ArrowRight' && nextItem) handleNavigate(nextItem);
     }
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editing, onClose, onSelect, prevItem, nextItem]);
+  }, [editing, handleClose, handleNavigate, prevItem, nextItem]);
+
+  function handleTapRotate90() {
+    if (savingRotation) return;
+    setRotationError(null);
+    const nextDeg = (((pendingRotationRef.current + 90) % 360) as RotationDeg);
+    pendingRotationRef.current = nextDeg;
+    setPendingRotationDeg(nextDeg);
+
+    if (rotationTimerRef.current !== null) {
+      window.clearTimeout(rotationTimerRef.current);
+      rotationTimerRef.current = null;
+    }
+
+    if (nextDeg !== 0) {
+      const targetItem = item;
+      rotationTimerRef.current = window.setTimeout(() => {
+        rotationTimerRef.current = null;
+        const degToCommit = pendingRotationRef.current;
+        if (degToCommit !== 0 && currentItemRef.current.id === targetItem.id) {
+          pendingRotationRef.current = 0;
+          setPendingRotationDeg(0);
+          void commitRotation(targetItem, degToCommit);
+        }
+      }, ROTATION_DEBOUNCE_MS);
+    }
+  }
 
   async function handleRetryFull() {
     if (!item.fileId) return;
@@ -234,7 +449,7 @@ export function Lightbox({
     setMetaError(null);
     const patch = {
       kid: editKid.trim() || item.kid,
-      box: editBox.trim(),
+      box: normalizeBoxValue(editBox),
       date: editDate || item.date,
       title: editTitle.trim(),
     };
@@ -257,6 +472,12 @@ export function Lightbox({
   }
 
   async function handleDelete() {
+    if (rotationTimerRef.current !== null) {
+      window.clearTimeout(rotationTimerRef.current);
+      rotationTimerRef.current = null;
+    }
+    pendingRotationRef.current = 0;
+    setPendingRotationDeg(0);
     setDeleting(true);
     try {
       if (!item.pending && item.fileId) {
@@ -275,6 +496,7 @@ export function Lightbox({
 
   const displaySrc = fullUrl || thumbUrl;
   const kidOptions = Array.from(new Set([...config.kids, item.kid].filter(Boolean)));
+  const isSidewaysPreview = pendingRotationDeg === 90 || pendingRotationDeg === 270;
 
   return (
     <div
@@ -283,9 +505,25 @@ export function Lightbox({
       aria-modal="true"
     >
       {/* Top toolbar */}
-      <div className="safe-top flex items-center justify-between gap-2 px-4 pb-3">
+      <div className="safe-top flex flex-wrap items-center justify-between gap-2 px-4 pb-3">
         <div className="flex items-center gap-2">
-          {loadingFull && (
+          {savingRotation && (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-1 text-xs font-medium text-emerald-200">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              Saving rotation…
+            </span>
+          )}
+          {!savingRotation && pendingRotationDeg !== 0 && (
+            <button
+              type="button"
+              onClick={flushPendingRotation}
+              className="inline-flex items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink shadow-sm transition hover:bg-white/90"
+            >
+              <Check className="h-3.5 w-3.5" />
+              Save Rotation ({pendingRotationDeg}°)
+            </button>
+          )}
+          {!savingRotation && loadingFull && (
             <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-2.5 py-1 text-xs text-white/80">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               Loading full-res…
@@ -301,7 +539,7 @@ export function Lightbox({
               Load Full-Res
             </button>
           )}
-          {item.pending && (
+          {item.pending && !savingRotation && (
             <span className="rounded-full bg-amber-500/20 px-2.5 py-1 text-xs font-medium text-amber-200">
               Uploading to Drive…
             </span>
@@ -309,6 +547,18 @@ export function Lightbox({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {displaySrc && (
+            <button
+              type="button"
+              onClick={handleTapRotate90}
+              disabled={savingRotation}
+              className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 text-xs font-medium text-white/90 transition hover:bg-white/20 active:scale-95 disabled:opacity-50"
+              title="Rotate 90° clockwise"
+            >
+              <RotateCw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Rotate 90°</span>
+            </button>
+          )}
           {item.fileId && (
             <a
               href={getDriveViewUrl(item.fileId)}
@@ -341,7 +591,7 @@ export function Lightbox({
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="ml-1 rounded-full bg-white/10 p-2 text-white/90 transition hover:bg-white/20"
             aria-label="Close viewer"
           >
@@ -350,17 +600,23 @@ export function Lightbox({
         </div>
       </div>
 
+      {rotationError && (
+        <div className="mx-auto mb-2 max-w-md rounded-full bg-red-500/20 px-4 py-1 text-xs text-red-200">
+          {rotationError}
+        </div>
+      )}
+
       {/* Main artwork stage */}
       <div
-        className="relative flex min-h-0 flex-1 items-center justify-center px-3 py-2 sm:px-14"
+        className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-3 py-2 sm:px-14"
         onClick={(e) => {
-          if (e.target === e.currentTarget && !editing) onClose();
+          if (e.target === e.currentTarget && !editing) handleClose();
         }}
       >
         {prevItem && !editing && (
           <button
             type="button"
-            onClick={() => onSelect(prevItem)}
+            onClick={() => handleNavigate(prevItem)}
             className="absolute left-3 top-1/2 z-10 hidden -translate-y-1/2 rounded-full bg-white/10 p-2.5 text-white/80 transition hover:bg-white/20 hover:text-white sm:flex"
             aria-label="Previous artwork"
           >
@@ -373,8 +629,20 @@ export function Lightbox({
             <img
               src={displaySrc}
               alt={item.title || `${item.kid}'s artwork`}
-              className="max-h-[calc(100vh-14rem)] max-w-full rounded-sm object-contain shadow-2xl"
-              style={{ backgroundColor: item.dominantHex }}
+              className="rounded-sm object-contain shadow-2xl transition-transform duration-150"
+              style={{
+                backgroundColor: item.dominantHex,
+                transform:
+                  pendingRotationDeg !== 0
+                    ? `rotate(${pendingRotationDeg}deg)`
+                    : undefined,
+                maxHeight: isSidewaysPreview
+                  ? 'min(calc(100vw - 3rem), calc(100vh - 15rem))'
+                  : 'calc(100vh - 14rem)',
+                maxWidth: isSidewaysPreview
+                  ? 'calc(100vh - 15rem)'
+                  : '100%',
+              }}
             />
           ) : (
             <div
@@ -389,7 +657,7 @@ export function Lightbox({
         {nextItem && !editing && (
           <button
             type="button"
-            onClick={() => onSelect(nextItem)}
+            onClick={() => handleNavigate(nextItem)}
             className="absolute right-3 top-1/2 z-10 hidden -translate-y-1/2 rounded-full bg-white/10 p-2.5 text-white/80 transition hover:bg-white/20 hover:text-white sm:flex"
             aria-label="Next artwork"
           >
@@ -436,7 +704,7 @@ export function Lightbox({
                     list="lightbox-box-list"
                     value={editBox}
                     onChange={(e) => setEditBox(e.target.value)}
-                    placeholder="Box 01"
+                    placeholder="Unboxed (or Attic 1…)"
                     className="w-full rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-sm text-white placeholder:text-white/40 focus:border-white/40 focus:outline-none"
                   />
                   <datalist id="lightbox-box-list">
@@ -454,7 +722,7 @@ export function Lightbox({
                     type="date"
                     value={editDate}
                     onChange={(e) => setEditDate(e.target.value)}
-                    className="w-full rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-sm text-white focus:border-white/40 focus:outline-none"
+                    className="w-full rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-sm tabular-nums text-white focus:border-white/40 focus:outline-none"
                   />
                 </div>
 
@@ -470,6 +738,49 @@ export function Lightbox({
                     className="w-full rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-sm text-white placeholder:text-white/40 focus:border-white/40 focus:outline-none"
                   />
                 </div>
+              </div>
+
+              {/* Quick box state & existing box shortcuts */}
+              <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setEditBox('')}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                    getBoxState(editBox) === 'unboxed'
+                      ? 'bg-white text-ink'
+                      : 'bg-white/10 text-white/80 hover:bg-white/20'
+                  }`}
+                >
+                  <PackageOpen className="h-3 w-3" />
+                  Unboxed
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditBox(RECYCLED_BOX)}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                    getBoxState(editBox) === 'recycled'
+                      ? 'bg-emerald-400 text-ink'
+                      : 'bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                  }`}
+                >
+                  <Recycle className="h-3 w-3" />
+                  Recycled · Digital Only
+                </button>
+                {existingBoxes.slice(0, 8).map((boxName) => (
+                  <button
+                    key={boxName}
+                    type="button"
+                    onClick={() => setEditBox(boxName)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
+                      normalizeBoxValue(editBox) === boxName
+                        ? 'bg-white text-ink'
+                        : 'bg-white/10 text-white/75 hover:bg-white/20'
+                    }`}
+                  >
+                    <Archive className="h-3 w-3 opacity-70" />
+                    {boxName}
+                  </button>
+                ))}
               </div>
 
               <div className="flex items-center justify-between pt-1">
@@ -539,19 +850,24 @@ export function Lightbox({
                     {item.kid}
                   </span>
                   <span className="text-white/30">·</span>
-                  <span className="text-sm text-white/75">{item.date}</span>
-                  {item.box ? (
+                  <span className="text-sm tabular-nums text-white/75">{item.date}</span>
+                  {getBoxState(item.box) === 'recycled' ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/20 px-2.5 py-0.5 text-xs font-semibold tracking-wide text-emerald-200">
+                      <Recycle className="h-3 w-3" />
+                      Recycled · Digital Only
+                    </span>
+                  ) : getBoxState(item.box) === 'boxed' ? (
                     <span className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold tracking-wide text-white">
                       <Archive className="h-3 w-3 text-white/75" />
-                      {item.box}
+                      {normalizeBoxValue(item.box)}
                     </span>
                   ) : (
                     <button
                       type="button"
                       onClick={startEditing}
-                      className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/25 px-2.5 py-0.5 text-xs font-medium text-white/60 transition hover:border-white/50 hover:text-white"
+                      className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/25 px-2.5 py-0.5 text-xs font-medium text-white/65 transition hover:border-white/50 hover:text-white"
                     >
-                      <Archive className="h-3 w-3" />
+                      <PackageOpen className="h-3 w-3" />
                       Unboxed
                     </button>
                   )}

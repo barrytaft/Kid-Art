@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { apiPing } from '../lib/api';
 import { clearThumbCache } from '../lib/db';
+import { DEFAULT_KIDS } from '../lib/storage';
 import type { AppConfig } from '../types';
 
 interface SettingsModalProps {
@@ -84,7 +85,7 @@ export function SettingsModal({
     onSave({
       apiUrl: apiUrl.trim(),
       passcode,
-      kids: kids.length > 0 ? kids : ['Ozzy', 'Vero'],
+      kids: kids.length > 0 ? kids : [...DEFAULT_KIDS],
       useMlDetector,
     });
     onClose();

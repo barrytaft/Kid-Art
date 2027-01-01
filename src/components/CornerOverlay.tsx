@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { canonicalizeCorners } from '../lib/imagePipeline';
 import type { QuadCorners } from '../types';
 
 type CornerKey = keyof QuadCorners;
@@ -37,7 +38,7 @@ export function CornerOverlay({
   const [box, setBox] = useState<ImageBox | null>(null);
   const [activeKey, setActiveKey] = useState<CornerKey | null>(null);
 
-  // Draw the captured frame onto the visible preview canvas once per sourceCanvas
+  // Draw the captured/rotated frame onto the visible preview canvas
   useEffect(() => {
     const preview = previewCanvasRef.current;
     if (!preview) return;
@@ -49,7 +50,7 @@ export function CornerOverlay({
     }
   }, [sourceCanvas]);
 
-  // Measure rendered preview canvas rectangle inside host container
+  // Measure rendered preview canvas rectangle inside host container (also after 90° rotation)
   useEffect(() => {
     const host = hostRef.current;
     const preview = previewCanvasRef.current;
@@ -69,11 +70,13 @@ export function CornerOverlay({
     };
 
     measure();
+    const rafId = window.requestAnimationFrame(measure);
     const ro = new ResizeObserver(measure);
     ro.observe(host);
     ro.observe(preview);
     window.addEventListener('resize', measure);
     return () => {
+      window.cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('resize', measure);
     };
@@ -89,7 +92,10 @@ export function CornerOverlay({
 
     const pt = corners[activeKey];
     const size = loupe.width;
-    const sampleRadius = Math.max(40, Math.min(sourceCanvas.width, sourceCanvas.height) * 0.08);
+    const sampleRadius = Math.max(
+      40,
+      Math.min(sourceCanvas.width, sourceCanvas.height) * 0.08
+    );
 
     ctx.clearRect(0, 0, size, size);
     ctx.fillStyle = '#141311';
@@ -156,6 +162,8 @@ export function CornerOverlay({
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     setActiveKey(null);
+    // Normalize into canonical [TL, TR, BR, BL] once the drag finishes
+    onChange(canonicalizeCorners(corners));
   }
 
   const toView = (pt: { x: number; y: number }) => {
@@ -166,7 +174,18 @@ export function CornerOverlay({
     };
   };
 
-  const viewPts = box
+  // Use canonical order for the SVG cutout polygon so lines never cross mid-drag
+  const canonicalForPolygon = canonicalizeCorners(corners);
+  const polyPts = box
+    ? {
+        topLeft: toView(canonicalForPolygon.topLeft),
+        topRight: toView(canonicalForPolygon.topRight),
+        bottomRight: toView(canonicalForPolygon.bottomRight),
+        bottomLeft: toView(canonicalForPolygon.bottomLeft),
+      }
+    : null;
+
+  const handlePts = box
     ? {
         topLeft: toView(corners.topLeft),
         topRight: toView(corners.topRight),
@@ -175,12 +194,12 @@ export function CornerOverlay({
       }
     : null;
 
-  const polygonPoints = viewPts
-    ? `${viewPts.topLeft.x},${viewPts.topLeft.y} ${viewPts.topRight.x},${viewPts.topRight.y} ${viewPts.bottomRight.x},${viewPts.bottomRight.y} ${viewPts.bottomLeft.x},${viewPts.bottomLeft.y}`
+  const polygonPoints = polyPts
+    ? `${polyPts.topLeft.x},${polyPts.topLeft.y} ${polyPts.topRight.x},${polyPts.topRight.y} ${polyPts.bottomRight.x},${polyPts.bottomRight.y} ${polyPts.bottomLeft.x},${polyPts.bottomLeft.y}`
     : '';
 
   const loupeOnRight =
-    activeKey && viewPts && box ? viewPts[activeKey].x < box.width * 0.5 : true;
+    activeKey && handlePts && box ? handlePts[activeKey].x < box.width * 0.5 : true;
 
   return (
     <div
@@ -193,7 +212,7 @@ export function CornerOverlay({
       />
 
       {/* Interactive 4-corner quad overlay */}
-      {!noCrop && box && viewPts && (
+      {!noCrop && box && handlePts && (
         <div
           className="pointer-events-none absolute"
           style={{
@@ -238,7 +257,7 @@ export function CornerOverlay({
 
           {/* Draggable 44px touch targets */}
           {CORNER_KEYS.map((key) => {
-            const pt = viewPts[key];
+            const pt = handlePts[key];
             const isActive = activeKey === key;
             return (
               <button
@@ -275,7 +294,12 @@ export function CornerOverlay({
             loupeOnRight ? 'right-4' : 'left-4'
           }`}
         >
-          <canvas ref={loupeCanvasRef} width={104} height={104} className="block h-24 w-24" />
+          <canvas
+            ref={loupeCanvasRef}
+            width={104}
+            height={104}
+            className="block h-24 w-24"
+          />
         </div>
       )}
     </div>

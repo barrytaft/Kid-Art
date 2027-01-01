@@ -10,10 +10,19 @@ import {
   ImagePlus,
   Loader2,
   Maximize2,
+  PackageOpen,
+  Recycle,
   RotateCcw,
+  RotateCw,
   Sparkles,
   X,
 } from 'lucide-react';
+import {
+  compareBoxNames,
+  getBoxState,
+  normalizeBoxValue,
+  RECYCLED_BOX,
+} from '../lib/boxes';
 import { enqueueOptimisticArt } from '../lib/db';
 import {
   captureVideoFrameToCanvas,
@@ -21,6 +30,8 @@ import {
   detectDocumentCorners,
   fileToCanvas,
   processCapturedArtwork,
+  rotateCanvas90CW,
+  rotateCorners90CW,
   warmUpScanner,
 } from '../lib/imagePipeline';
 import {
@@ -53,6 +64,7 @@ interface ReviewState {
   sourceCanvas: HTMLCanvasElement;
   corners: QuadCorners;
   noCrop: boolean;
+  rotationTurns: number;
   detecting: boolean;
   detected: boolean;
   detectNote: string | null;
@@ -208,11 +220,34 @@ export function CaptureView({
       sourceCanvas: canvas,
       corners: initialCorners,
       noCrop: false,
+      rotationTurns: 0,
       detecting: true,
       detected: false,
       detectNote: config.useMlDetector ? 'Running ML detector…' : 'Detecting edges…',
     });
     void runCornerDetection(canvas, config.useMlDetector);
+  }
+
+  function handleRotate90() {
+    if (!review) return;
+    // Cancel any in-flight detection tied to the pre-rotation canvas
+    detectRunIdRef.current += 1;
+    const oldHeight = review.sourceCanvas.height;
+    const rotatedCanvas = rotateCanvas90CW(review.sourceCanvas);
+    const rotatedCorners = rotateCorners90CW(review.corners, oldHeight);
+    setReview({
+      ...review,
+      sourceCanvas: rotatedCanvas,
+      corners: rotatedCorners,
+      rotationTurns: (review.rotationTurns + 1) % 4,
+      detecting: false,
+      detectNote: null,
+    });
+  }
+
+  function handleRetake() {
+    detectRunIdRef.current += 1;
+    setReview(null);
   }
 
   function handleShutter() {
@@ -253,23 +288,25 @@ export function CaptureView({
   function handleSaveAndNext() {
     if (!review) return;
 
+    const normalizedBox = normalizeBoxValue(prefs.box);
     const snapshot = {
       sourceCanvas: review.sourceCanvas,
       corners: review.corners,
       noCrop: review.noCrop,
       kid: prefs.kid,
-      box: prefs.box,
+      box: normalizedBox,
       date: prefs.date || getTodayLocalDate(),
       title: title.trim(),
     };
 
-    // Remember box in recentBoxes and clear optional title immediately
-    if (snapshot.box.trim()) {
+    // Remember physical named box in recentBoxes and clear optional title immediately
+    if (normalizedBox && normalizedBox !== RECYCLED_BOX) {
       setPrefs((prev) => ({
         ...prev,
+        box: normalizedBox,
         recentBoxes: [
-          snapshot.box.trim(),
-          ...prev.recentBoxes.filter((b) => b !== snapshot.box.trim()),
+          normalizedBox,
+          ...prev.recentBoxes.filter((b) => b !== normalizedBox),
         ].slice(0, 12),
       }));
     }
@@ -300,8 +337,20 @@ export function CaptureView({
   }
 
   const boxSuggestions = Array.from(
-    new Set([...prefs.recentBoxes, ...existingBoxes].filter(Boolean))
-  );
+    new Set(
+      [...prefs.recentBoxes, ...existingBoxes]
+        .map((b) => normalizeBoxValue(b))
+        .filter((b) => b && b !== RECYCLED_BOX)
+    )
+  ).sort(compareBoxNames);
+
+  const currentBoxState = getBoxState(prefs.box);
+  const currentBoxLabel =
+    currentBoxState === 'unboxed'
+      ? 'Unboxed'
+      : currentBoxState === 'recycled'
+        ? 'Recycled'
+        : normalizeBoxValue(prefs.box);
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col bg-[#11100F] text-white">
@@ -354,11 +403,21 @@ export function CaptureView({
               className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
                 showBoxPicker
                   ? 'border-white bg-white text-ink'
-                  : 'border-white/20 bg-white/10 text-white hover:bg-white/15'
+                  : currentBoxState === 'recycled'
+                    ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                    : currentBoxState === 'unboxed'
+                      ? 'border-dashed border-white/25 bg-white/5 text-white/85 hover:bg-white/15'
+                      : 'border-white/20 bg-white/10 text-white hover:bg-white/15'
               }`}
             >
-              <Archive className="h-3.5 w-3.5" />
-              <span>{prefs.box || 'Set Box'}</span>
+              {currentBoxState === 'recycled' ? (
+                <Recycle className="h-3.5 w-3.5" />
+              ) : currentBoxState === 'unboxed' ? (
+                <PackageOpen className="h-3.5 w-3.5" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" />
+              )}
+              <span>{currentBoxLabel}</span>
             </button>
 
             <button
@@ -367,7 +426,7 @@ export function CaptureView({
                 setShowDatePicker((v) => !v);
                 setShowBoxPicker(false);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium tabular-nums transition ${
                 showDatePicker
                   ? 'border-white bg-white text-ink'
                   : 'border-white/20 bg-white/10 text-white/90 hover:bg-white/15'
@@ -393,7 +452,7 @@ export function CaptureView({
             </button>
 
             {sessionCount > 0 && (
-              <span className="ml-auto text-[11px] font-medium text-white/55">
+              <span className="ml-auto text-[11px] font-medium tabular-nums text-white/55">
                 {sessionCount} snapped
               </span>
             )}
@@ -402,21 +461,61 @@ export function CaptureView({
           {/* Collapsible Box Picker */}
           {showBoxPicker && (
             <div className="rounded-xl border border-white/15 bg-[#1D1C19] p-3">
+              {/* Quick states: Unboxed & Recycled */}
+              <div className="mb-2.5 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrefs((p) => ({ ...p, box: '' }));
+                    setShowBoxPicker(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                    currentBoxState === 'unboxed'
+                      ? 'bg-white text-ink'
+                      : 'bg-white/10 text-white/85 hover:bg-white/20'
+                  }`}
+                >
+                  <PackageOpen className="h-3 w-3" />
+                  <span>Unboxed</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrefs((p) => ({ ...p, box: RECYCLED_BOX }));
+                    setShowBoxPicker(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                    currentBoxState === 'recycled'
+                      ? 'bg-emerald-400 text-ink'
+                      : 'bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30'
+                  }`}
+                >
+                  <Recycle className="h-3 w-3" />
+                  <span>Recycled (Digital Only)</span>
+                </button>
+              </div>
+
               <div className="flex items-center gap-2">
                 <input
                   type="text"
                   autoFocus
-                  placeholder="e.g. Box 01, Attic Bin A…"
-                  value={prefs.box}
+                  placeholder="Type a box name (e.g. Attic 1, Office 7)…"
+                  value={currentBoxState === 'boxed' ? prefs.box : ''}
                   onChange={(e) => setPrefs((p) => ({ ...p, box: e.target.value }))}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') setShowBoxPicker(false);
+                    if (e.key === 'Enter') {
+                      setPrefs((p) => ({ ...p, box: normalizeBoxValue(p.box) }));
+                      setShowBoxPicker(false);
+                    }
                   }}
                   className="flex-1 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-sm text-white placeholder:text-white/40 focus:border-white/40 focus:outline-none"
                 />
                 <button
                   type="button"
-                  onClick={() => setShowBoxPicker(false)}
+                  onClick={() => {
+                    setPrefs((p) => ({ ...p, box: normalizeBoxValue(p.box) }));
+                    setShowBoxPicker(false);
+                  }}
                   className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-ink"
                 >
                   Done
@@ -424,7 +523,7 @@ export function CaptureView({
               </div>
               {boxSuggestions.length > 0 && (
                 <div className="mt-2.5 flex flex-wrap gap-1.5">
-                  {boxSuggestions.slice(0, 8).map((boxName) => (
+                  {boxSuggestions.slice(0, 10).map((boxName) => (
                     <button
                       key={boxName}
                       type="button"
@@ -432,12 +531,13 @@ export function CaptureView({
                         setPrefs((p) => ({ ...p, box: boxName }));
                         setShowBoxPicker(false);
                       }}
-                      className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                        prefs.box === boxName
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition ${
+                        normalizeBoxValue(prefs.box) === boxName
                           ? 'bg-white text-ink'
                           : 'bg-white/10 text-white/80 hover:bg-white/20'
                       }`}
                     >
+                      <Archive className="h-3 w-3 opacity-70" />
                       {boxName}
                     </button>
                   ))}
@@ -584,16 +684,28 @@ export function CaptureView({
         <div className="mx-auto max-w-xl">
           {review ? (
             <div className="flex flex-col gap-3">
-              {/* Secondary toggles: No Crop, ML Detector, Retake */}
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => setReview(null)}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/5 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-white/15"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Retake
-                </button>
+              {/* Secondary toggles: Retake, Rotate 90°, ML Detector, No Crop */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRetake}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/5 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/15"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Retake
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleRotate90}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-white/25 bg-white/10 px-3 py-2 text-xs font-semibold text-white transition hover:bg-white/20 active:scale-95"
+                    title="Rotate image 90° clockwise"
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    <span>Rotate 90°</span>
+                  </button>
+                </div>
 
                 <div className="flex items-center gap-2">
                   <button
@@ -618,7 +730,7 @@ export function CaptureView({
                         prev ? { ...prev, noCrop: !prev.noCrop } : prev
                       )
                     }
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-semibold transition ${
                       review.noCrop
                         ? 'border-white bg-white text-ink'
                         : 'border-white/20 bg-white/10 text-white hover:bg-white/20'

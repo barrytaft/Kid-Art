@@ -30,6 +30,17 @@ interface UpdateMetaResponse extends ApiBaseResponse {
   item: ArtItem;
 }
 
+interface BulkAssignBoxResponse extends ApiBaseResponse {
+  updatedIds: string[];
+  box: string;
+}
+
+interface ReplaceImageResponse extends ApiBaseResponse {
+  id: string;
+  fileId: string;
+  thumbId: string;
+}
+
 interface DeleteResponse extends ApiBaseResponse {
   id: string;
 }
@@ -54,6 +65,17 @@ export interface UpdateMetaPayload {
   box?: string;
   date?: string;
   title?: string;
+}
+
+export interface ReplaceImagePayload {
+  id: string;
+  fullBase64: string;
+  thumbBase64: string;
+}
+
+export interface BulkAssignBoxPayload {
+  ids: string[];
+  box: string;
 }
 
 /**
@@ -155,6 +177,29 @@ export async function apiUpdateMeta(
 ): Promise<ArtItem> {
   const res = await postAppsScript<UpdateMetaResponse>(config, 'updateMeta', { ...payload });
   return res.item;
+}
+
+export async function apiBulkAssignBox(
+  config: Pick<AppConfig, 'apiUrl' | 'passcode'>,
+  payload: BulkAssignBoxPayload
+): Promise<{ updatedIds: string[]; box: string }> {
+  const res = await postAppsScript<BulkAssignBoxResponse>(config, 'bulkAssignBox', {
+    ...payload,
+  });
+  return {
+    updatedIds: Array.isArray(res.updatedIds) ? res.updatedIds : [],
+    box: typeof res.box === 'string' ? res.box : payload.box,
+  };
+}
+
+export async function apiReplaceImage(
+  config: Pick<AppConfig, 'apiUrl' | 'passcode'>,
+  payload: ReplaceImagePayload
+): Promise<{ id: string; fileId: string; thumbId: string }> {
+  const res = await postAppsScript<ReplaceImageResponse>(config, 'replaceImage', {
+    ...payload,
+  });
+  return { id: res.id, fileId: res.fileId, thumbId: res.thumbId };
 }
 
 export async function apiDelete(

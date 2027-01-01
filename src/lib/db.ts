@@ -262,6 +262,108 @@ export async function updatePendingUploadMeta(
   await tx.done;
 }
 
+export async function bulkUpdateItemsBox(
+  ids: string[],
+  box: string
+): Promise<{ syncedIds: string[]; pendingIds: string[]; previousBoxes: Record<string, string> }> {
+  const db = await getDB();
+  const tx = db.transaction(['items', 'queue'], 'readwrite');
+  const itemStore = tx.objectStore('items');
+  const queueStore = tx.objectStore('queue');
+
+  const syncedIds: string[] = [];
+  const pendingIds: string[] = [];
+  const previousBoxes: Record<string, string> = {};
+
+  for (const id of ids) {
+    const item = await itemStore.get(id);
+    if (item) {
+      previousBoxes[id] = item.box;
+      await itemStore.put({ ...item, box });
+    }
+    const queued = await queueStore.get(id);
+    if (queued) {
+      await queueStore.put({ ...queued, box });
+      pendingIds.push(id);
+    } else if (item && !item.pending && item.fileId) {
+      syncedIds.push(id);
+    }
+  }
+
+  await tx.done;
+  return { syncedIds, pendingIds, previousBoxes };
+}
+
+export async function restoreItemsBoxSnapshot(
+  previousBoxes: Record<string, string>
+): Promise<void> {
+  const entries = Object.entries(previousBoxes);
+  if (entries.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction('items', 'readwrite');
+  for (const [id, box] of entries) {
+    const item = await tx.store.get(id);
+    if (item) {
+      await tx.store.put({ ...item, box });
+    }
+  }
+  await tx.done;
+}
+
+export async function updatePendingUploadImages(
+  id: string,
+  fullBlob: Blob,
+  thumbDataUrl: string
+): Promise<boolean> {
+  const db = await getDB();
+  const tx = db.transaction(['queue', 'thumbs'], 'readwrite');
+  await tx.objectStore('thumbs').put({
+    id,
+    dataUrl: thumbDataUrl,
+    cachedAt: Date.now(),
+  });
+  const queued = await tx.objectStore('queue').get(id);
+  let updatedQueue = false;
+  if (queued) {
+    await tx.objectStore('queue').put({
+      ...queued,
+      fullBlob,
+      thumbDataUrl,
+    });
+    updatedQueue = true;
+  }
+  await tx.done;
+  return updatedQueue;
+}
+
+export async function updateSyncedItemImageIds(
+  id: string,
+  fileId: string,
+  thumbId: string,
+  thumbDataUrl: string
+): Promise<ArtItem | null> {
+  const db = await getDB();
+  const tx = db.transaction(['items', 'thumbs'], 'readwrite');
+  await tx.objectStore('thumbs').put({
+    id,
+    dataUrl: thumbDataUrl,
+    cachedAt: Date.now(),
+  });
+  const existing = await tx.objectStore('items').get(id);
+  let updated: ArtItem | null = null;
+  if (existing) {
+    updated = {
+      ...existing,
+      fileId,
+      thumbId,
+      pending: false,
+    };
+    await tx.objectStore('items').put(updated);
+  }
+  await tx.done;
+  return updated;
+}
+
 export async function clearThumbCache(): Promise<void> {
   const db = await getDB();
   await db.clear('thumbs');

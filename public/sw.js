@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kid-art-shell-v1';
+const CACHE_NAME = 'kid-art-shell-v3';
 const APP_SHELL = [
   './',
   './index.html',

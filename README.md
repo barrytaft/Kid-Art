@@ -13,7 +13,7 @@ A minimal, zero-lag Progressive Web App for photographing kids' artwork, auto-cr
    - **Execute as:** `Me`
    - **Who has access:** `Anyone`
    - Click **Deploy**, authorize Drive & Sheets permissions when prompted, and copy the resulting **Web app URL** (`https://script.google.com/macros/s/.../exec`).
-5. **Connect the PWA:** Open the deployed web app, enter your **Web app URL** and **Passcode** in the first-run setup modal, and tap **Test Connection**. On first upload, the script automatically creates `Kids Art/` in your Google Drive with the `ArtIndex` spreadsheet, `{Kid}/{YYYY}/` folders, and `_thumbs/`.
+5. **Connect the PWA:** Open the deployed web app, enter your **Web app URL** and **Passcode** in the first-run setup modal, and tap **Test Connection**. Default artists are **Roisin** and **Oslo** (customizable in Settings). On first upload, the script automatically creates `Kids Art/` in your Google Drive with the `ArtIndex` spreadsheet, `{Kid}/{YYYY}/` folders, and `_thumbs/`.
 
 > **Updating `Code.gs` later:** In Apps Script, choose **Deploy → Manage deployments → Edit (pencil) → Version: New version → Deploy** so the URL stays the same.
 

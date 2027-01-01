@@ -13,6 +13,7 @@
   }
 
   body {
+    @apply font-sans antialiased;
     overscroll-behavior-y: none;
   }
 }

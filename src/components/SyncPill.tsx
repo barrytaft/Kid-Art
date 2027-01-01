@@ -23,7 +23,7 @@ export function SyncPill({ syncState, onRetry, variant = 'light' }: SyncPillProp
         title="Uploading artwork to Google Drive"
       >
         <CloudUpload className="h-3.5 w-3.5 animate-pulse text-accent" />
-        <span>Uploading {pendingCount}…</span>
+        <span>Uploading <span className="tabular-nums">{pendingCount}</span>…</span>
       </div>
     );
   }
@@ -41,7 +41,7 @@ export function SyncPill({ syncState, onRetry, variant = 'light' }: SyncPillProp
         title={lastError || 'Tap to retry upload'}
       >
         <AlertCircle className="h-3.5 w-3.5" />
-        <span>Retry {failedCount}</span>
+        <span>Retry <span className="tabular-nums">{failedCount}</span></span>
         <RefreshCw className="h-3 w-3 opacity-80" />
       </button>
     );
@@ -60,7 +60,7 @@ export function SyncPill({ syncState, onRetry, variant = 'light' }: SyncPillProp
         title="Queued for upload — tap to sync now"
       >
         <CloudUpload className="h-3.5 w-3.5" />
-        <span>Queued {pendingCount}</span>
+        <span>Queued <span className="tabular-nums">{pendingCount}</span></span>
       </button>
     );
   }

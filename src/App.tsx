@@ -4,12 +4,15 @@ import { GalleryView } from './components/GalleryView';
 import { Lightbox } from './components/Lightbox';
 import { SettingsModal } from './components/SettingsModal';
 import { SetupModal } from './components/SetupModal';
-import { apiGetThumbs, apiList } from './lib/api';
+import { apiBulkAssignBox, apiGetThumbs, apiList } from './lib/api';
+import { compareBoxNames, normalizeBoxValue, RECYCLED_BOX } from './lib/boxes';
 import {
+  bulkUpdateItemsBox,
   getAllCachedItems,
   getAllCachedThumbs,
   mergeServerItems,
   putCachedThumbsBatch,
+  restoreItemsBoxSnapshot,
 } from './lib/db';
 import { isConfigured, loadConfig, saveConfig } from './lib/storage';
 import { syncEngine } from './lib/sync';
@@ -42,6 +45,25 @@ export function App() {
   const [listError, setListError] = useState<string | null>(null);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [actionToast, setActionToast] = useState<{
+    type: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((type: 'ok' | 'error', text: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setActionToast({ type, text });
+    if (type === 'ok') {
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
+        setActionToast(null);
+      }, 3000);
+    }
+  }, []);
 
   const hydratedRef = useRef(false);
   const thumbsRef = useRef<Record<string, string>>({});
@@ -230,6 +252,14 @@ export function App() {
     );
   }, []);
 
+  const handleThumbUpdated = useCallback((id: string, thumbDataUrl: string) => {
+    setThumbs((prev) => {
+      const next = { ...prev, [id]: thumbDataUrl };
+      thumbsRef.current = next;
+      return next;
+    });
+  }, []);
+
   const handleItemDeleted = useCallback((id: string) => {
     setItems((prev) => prev.filter((item) => item.id !== id));
     setThumbs((prev) => {
@@ -248,14 +278,65 @@ export function App() {
     void hydrateMissingThumbs(items, config);
   }, [config, hydrateMissingThumbs, items]);
 
+  const handleBulkAssignBox = useCallback(
+    async (ids: string[], rawBox: string) => {
+      if (ids.length === 0) return;
+      const targetBox = normalizeBoxValue(rawBox);
+      const idSet = new Set(ids);
+
+      // Optimistic React UI update immediately (0ms lag)
+      setItems((prev) =>
+        prev.map((item) => (idSet.has(item.id) ? { ...item, box: targetBox } : item))
+      );
+
+      // Persist immediately in IndexedDB (updates both items store and any pending queue entries)
+      const { syncedIds, previousBoxes } = await bulkUpdateItemsBox(ids, targetBox);
+
+      const label =
+        targetBox === ''
+          ? 'Unboxed'
+          : targetBox === RECYCLED_BOX
+            ? 'Recycled (Digital Only)'
+            : targetBox;
+      const countText = `${ids.length} ${ids.length === 1 ? 'piece' : 'pieces'}`;
+
+      if (syncedIds.length === 0) {
+        showToast('ok', `Moved ${countText} to ${label}`);
+        return;
+      }
+
+      try {
+        await apiBulkAssignBox(config, { ids: syncedIds, box: targetBox });
+        showToast('ok', `Moved ${countText} to ${label}`);
+      } catch (err) {
+        // Roll back only the synced IDs that failed on the server (keep local queue updates)
+        const rollbackMap: Record<string, string> = {};
+        for (const sid of syncedIds) {
+          if (sid in previousBoxes) {
+            rollbackMap[sid] = previousBoxes[sid];
+          }
+        }
+        await restoreItemsBoxSnapshot(rollbackMap);
+        setItems((prev) =>
+          prev.map((item) =>
+            item.id in rollbackMap ? { ...item, box: rollbackMap[item.id] } : item
+          )
+        );
+        const msg =
+          err instanceof Error ? err.message : 'Failed to update boxes on Google Drive.';
+        showToast('error', `Could not move to ${label}: ${msg}`);
+      }
+    },
+    [config, showToast]
+  );
+
   const existingBoxes = useMemo(() => {
     const set = new Set<string>();
     for (const item of items) {
-      if (item.box) set.add(item.box);
+      const box = normalizeBoxValue(item.box);
+      if (box && box !== RECYCLED_BOX) set.add(box);
     }
-    return Array.from(set).sort((a, b) =>
-      a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
-    );
+    return Array.from(set).sort(compareBoxNames);
   }, [items]);
 
   const selectedItem = useMemo(
@@ -285,11 +366,14 @@ export function App() {
           syncState={syncState}
           loadingList={loadingList}
           listError={listError}
+          actionToast={actionToast}
+          onDismissToast={() => setActionToast(null)}
           onRefresh={() => void refreshFromServer()}
           onRetrySync={() => void syncEngine.retryNow()}
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenCapture={() => navigate('capture')}
           onSelectItem={(item) => setSelectedItemId(item.id)}
+          onBulkAssignBox={handleBulkAssignBox}
         />
       )}
 
@@ -303,6 +387,7 @@ export function App() {
           onClose={() => setSelectedItemId(null)}
           onSelect={(item) => setSelectedItemId(item.id)}
           onUpdated={handleItemUpdated}
+          onThumbUpdated={handleThumbUpdated}
           onDeleted={handleItemDeleted}
         />
       )}

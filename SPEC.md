@@ -74,7 +74,7 @@ Include a short `README.md` with exact 5-step instructions to paste `Code.gs`, s
 
 ## UX & Views (Minimal, Gallery-First)
 
-Default kids list: `["Ozzy", "Vero"]` (configurable in Settings).
+Default kids list: `["Roisin", "Oslo"]` (configurable in Settings).
 
 ### 1. First-Run Setup Modal (Only if unconfigured)
 
@@ -86,7 +86,7 @@ Default kids list: `["Ozzy", "Vero"]` (configurable in Settings).
 - **Visual Style:** Clean warm-off-white museum wall (`#FAFAF8`), subtle hairline borders, generous whitespace, crisp typography, artwork framed with subtle drop shadow.
 - **Picture of the Day Card:** Featured banner at top, deterministically picked by hashing today's local date (`YYYY-MM-DD`) against the total archive count so it stays fixed all day. Tapping opens the lightbox.
 - **Minimal Control Strip:**
-  - Kid filter pills: `All` | `Ozzy` | `Vero`
+  - Kid filter pills: `All` | `Roisin` | `Oslo`
   - Box filter dropdown (populated from existing box labels)
   - Sort/Group toggle: **Date (Newest)** | **Color Spectrum** (sorted smoothly by `hue`, monochrome pieces grouped at the end) | **By Box**
 - **Grid:** Responsive masonry/grid layout. Cards show `dominantHex` placeholder until thumbnail hydrates from IndexedDB (fetching missing thumbs from `getThumbs` in background batches of 10 and caching forever).
@@ -102,7 +102,7 @@ Default kids list: `["Ozzy", "Vero"]` (configurable in Settings).
 ### 4. Rapid Capture Mode
 
 - **Sticky Top Bar** (persists in `localStorage` across shots and app restarts):
-  - 1-tap Kid toggle (`Ozzy` / `Vero`)
+  - 1-tap Kid toggle (`Roisin` / `Oslo`)
   - Box input pill (e.g., `Box 01`, quick-tap to change, remembers recent box names)
   - Optional collapsible Title/Note field (defaults blank so it never slows down batch shooting)
   - Date defaults to today (editable if scanning older art)

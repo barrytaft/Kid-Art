@@ -13,7 +13,7 @@ export default {
       },
       fontFamily: {
         sans: [
-          'Inter',
+          '"Plus Jakarta Sans Variable"',
           '-apple-system',
           'BlinkMacSystemFont',
           '"Segoe UI"',
